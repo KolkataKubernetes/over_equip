@@ -1,0 +1,533 @@
+---
+title: "Returns to equipment investment: Are Farmers Over-equipped?"
+format: pdf
+---
+
+## A few references
+https://www.farmprogress.com/farming-equipment/why-machinery-costs-separate-high-profit-farms-from-lower-profit-ones
+
+https://www.reuters.com/markets/commodities/too-many-tractors-boom-times-fade-farm-equipment-piles-up-2024-05-09/
+
+## Motivation
+
+With machinery costs increasing acutely over the last 4-5 years, producers are starting to reconsider machinery upgrade decisions in the face of low commodity prices. A few news articles (see above) have discussed whether farmers are over-equipped, citing large variation in purchasing behavior amongst producers in the Midwest. While work has been done to quantify the increase in cost and segment machinery investment behavior by producer profitability, I instead wanted to see how the asset-yield tradeoff has evolved over the last 20 years using USDA NASS Ag Census data. To isolate the most productive row-crop states, I only include data from Illinois, Indiana, Iowa, Kansas, Michigan, Minnesota, Missouri, Nebraska, North Dakota, Ohio, South Dakota, and Wisconsin.
+
+
+
+```{r config}
+#| echo: false
+#| warning: false
+#| message: false
+
+
+# -------------------------------------------------------------
+# 0. Config
+# -------------------------------------------------------------
+
+library('tidyverse')
+library('scales')
+library('fixest')
+
+# --- Minimal, clean theme
+theme_im <- function(base_size = 12) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title.position  = "plot",
+      plot.caption.position = "plot",
+      panel.grid.minor     = element_blank(),
+      panel.grid.major.x   = element_line(linewidth = 0.3),
+      panel.grid.major.y   = element_line(linewidth = 0.3),
+      legend.position      = "top",
+      legend.title         = element_text(face = "bold"),
+      plot.title           = element_text(face = "bold"),
+      axis.title           = element_text(face = "bold")
+    )
+}
+
+
+# -------------------------------------------------------------
+# 1. Load/Clean CSV Inputs
+# -------------------------------------------------------------
+
+# --- Load data from Box
+
+machine_assets <- read.csv('/Users/indermajumdar/Library/CloudStorage/Box-Box/Machinery Investment Yield/0_inputs/machinery_assets_totals.csv') 
+
+total_acres <- read.csv('/Users/indermajumdar/Library/CloudStorage/Box-Box/Machinery Investment Yield/0_inputs/acres_agland.csv') 
+ # reframe(year = Year, state = State, county = County, acres = Value)
+  
+corn_yield_survey <- read_csv('/Users/indermajumdar/Library/CloudStorage/Box-Box/Machinery Investment Yield/0_inputs/corn_yield_survey.csv')
+
+acres_operated_1 <- read_csv('/Users/indermajumdar/Library/CloudStorage/Box-Box/Machinery Investment Yield/0_inputs/acres_operated_1.csv')
+
+acres_operated_2 <- read_csv('/Users/indermajumdar/Library/CloudStorage/Box-Box/Machinery Investment Yield/0_inputs/acres_operated_2.csv')
+
+acres_operated <- rbind(acres_operated_1, acres_operated_2)
+
+rm(acres_operated_2, acres_operated_1)
+
+# --- Loop through and clean out characters from values
+
+for (nm in ls()) {
+  obj <- get(nm)
+  
+
+  if (is.data.frame(obj) && "Value" %in% names(obj)) {   # Only touch data frames that actually have a "Value" column
+    
+    obj <- obj |>
+      mutate(Value = str_trim(Value)) |>
+      mutate(Value = case_when(
+        Value %in% c("(D)", "(S)", "(Z)", "(NA)", "") ~ NA_character_,
+        TRUE ~ Value
+      )) |>
+      mutate(Value = readr::parse_number(Value))
+    
+    assign(nm, obj)  # write it back to the environment
+  }
+}
+
+# --- reframe for relevant columns only
+
+machine_assets |> 
+  filter(!is.na(Value)) |>
+  reframe(year = Year, state = State, county = County, assets = Value) -> machine_assets
+
+total_acres |>
+  filter(!is.na(Value)) |>
+  reframe(year = Year, state = State, county = County, acres = Value) -> total_acres
+
+corn_yield_survey |>
+  filter(!is.na(Value)) |>
+  reframe(year = Year, state = State, county = County, yield = Value) -> corn_yield_survey
+
+acres_operated |>
+  filter(!is.na(Value)) |>
+  group_by(Year, State, County) |>
+  mutate(acres = sum(Value)) |>
+  reframe(year = Year, state = State, county = County, acres) -> acres_operated
+
+standardize_county <- function(x) {
+  x |> str_to_upper() |> str_replace_all("[^A-Z]", "")
+}
+
+machine_assets$county <- standardize_county(machine_assets$county)
+corn_yield_survey$county <- standardize_county(corn_yield_survey$county)
+acres_operated$county <- standardize_county(acres_operated$county)
+
+# --- GDP deflate assets
+
+gdp_deflator <- tibble::tribble(
+  ~year, ~index_2017_100,
+  2002,  75.515,
+  2007,  86.349,
+  2012,  93.185,
+  2017, 100.0,
+  2022, 118.023,
+  2024, 125.428   # <--- whatever 2024 actually is once available
+)
+
+# Create factor to convert each year to 2024 dollars
+# gdp_deflator <- gdp_deflator |>
+#  mutate(deflator_to_2024 = index_2017_100[year == 2024] / index_2017_100)
+
+# Now merge with your machinery assets table
+
+# machine_assets |> 
+#  left_join(gdp_deflator |> select(year, deflator_to_2024), by = "year") |>
+#  mutate(assets_real = assets*deflator_to_2024) |>
+#  reframe(year, state, county, assets_real) -> machine_assets
+  
+# Potentially for later: Find "Land In Farms"
+
+# Clean up
+
+#rm(gdp_deflator, obj)
+
+
+# --- producer price index 
+
+ppi_monthly <- read_csv('/Users/indermajumdar/Library/CloudStorage/Box-Box/Machinery Investment Yield/0_inputs/WPU1114.csv')
+
+ppi_annual <- ppi_monthly %>%
+  mutate(year = lubridate::year(observation_date)) |>
+  group_by(year) %>%
+  summarise(
+    ppi_avg = mean(WPU1114, na.rm = TRUE)   # annual average
+  )
+
+reference_year <- 2024
+ppi_annual <- ppi_annual %>%
+  mutate(deflator_to_2024 = ppi_avg[year == reference_year] / ppi_avg)
+
+machine_assets <- machine_assets %>%
+  left_join(ppi_annual %>% select(year, deflator_to_2024), by = "year") %>%
+  mutate(assets_real = assets * deflator_to_2024)
+
+# Potentially for later: Find "Land In Farms"
+
+# Clean up
+
+rm(gdp_deflator, ppi_monthly, ppi_annual, obj)
+
+# --- Fixed Effects for corn yields
+
+
+model <- lm(data = corn_yield_survey, formula = yield ~ factor(state))
+
+corn_yield_survey$yield_FE <- resid(model)
+
+rm(model)
+
+model <- lm(data = machine_assets, formula = assets_real ~ factor(state))
+
+machine_assets$assets_FE <- resid(model)
+
+rm(model)
+
+# -------------------------------------------------------------
+# 2. Calculate Assets Per Acre
+# -------------------------------------------------------------
+
+assets_acres <- left_join(machine_assets, acres_operated, by = c("year", "state", "county")) |>
+  mutate(machinery_per_acre = (assets / acres), machinery_per_acre_real = (assets_real / acres), machinery_per_acre_FE = (assets_FE / acres)) |>
+  reframe(year, state, county, machinery_per_acre, machinery_per_acre_real) |>
+  distinct()
+
+
+# --- Fixed Effects for assets per acre
+
+model <- lm(machinery_per_acre ~ factor(state), data = assets_acres)
+assets_acres$machinery_per_acre_FE <- resid(model)
+
+# -------------------------------------------------------------
+# 3. Join with yields
+# -------------------------------------------------------------
+
+census_years <- c(2002,2007,2012,2017,2022)
+
+assets_acres |>
+  inner_join(corn_yield_survey |> filter(year %in% census_years),  by = c("year", "state", "county")) -> assets_yields
+
+
+# -------------------------------------------------------------
+# 3b. Collapse to state-level panel (unweighted means)
+# -------------------------------------------------------------
+
+state_panel <- assets_yields %>%
+  group_by(year, state) %>%
+  summarise(
+    machinery_per_acre = mean(machinery_per_acre, na.rm = TRUE),
+    yield              = mean(yield,              na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+```
+
+## Descriptives: How have machinery assets evolved over time?
+
+The chart below shows how machinery assets have evolved between 2002-2022.
+
+First, let's take a look at equipment costs nominally:
+
+```{r}
+#| echo: false
+
+
+machine_assets |>
+  group_by(year) |> 
+  summarise(
+    n      = n(),
+    mean   = mean(assets, na.rm = TRUE),
+    median = median(assets, na.rm = TRUE),
+    p25    = quantile(assets, 0.25, na.rm = TRUE),
+    p75    = quantile(assets, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  ggplot(aes(x = year)) + 
+  geom_line(aes(y = median, linetype = "Median"), linewidth = 0.9) +
+  geom_line(aes(y = mean,   linetype = "Mean"),   linewidth = 0.9) +
+  geom_point(aes(y = median), size = 1.3) +
+  geom_point(aes(y = mean),   size = 1.3) +
+  geom_ribbon(aes(ymin = p25, ymax = p75), alpha = 0.2, fill = "grey70") +
+  scale_linetype_manual(
+    name = "Measure",
+    values = c("Median" = "dashed", "Mean" = "solid")
+  ) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = label_comma()) +
+  labs( #Don't include a title, subtitle or caption: handle in tiks latex
+    x = "Year", 
+    y = "Machinery Totals: Asset Value",
+    title = "Distribution of machinery asset holdings (county level)"
+  ) +
+  theme_im()
+
+
+```
+
+However, what happens when I adjust for the agricultural and machinery producer price index? While the trend above shows an acute positive increase, it's unclear whether that increase is driven by changes in producer equipment purhcase behavior or simply an increase in the cost of goods sold. The producer price index measures prices received by equipment manufacturers, and is customarily used to deflate nominal industrial values into real terms. 
+
+A good way to think of the producer price index is as follows: If I bought the exact same tractor (or combine, or planter) this year versus last year, how much more or less would the manufacturer charge me?
+
+```{r}
+#| echo: false
+
+
+machine_assets |>
+  group_by(year) |> 
+  summarise(
+    n      = n(),
+    mean   = mean(assets_real, na.rm = TRUE),
+    median = median(assets_real, na.rm = TRUE),
+    p25    = quantile(assets_real, 0.25, na.rm = TRUE),
+    p75    = quantile(assets_real, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  ggplot(aes(x = year)) + 
+  geom_line(aes(y = median, linetype = "Median"), linewidth = 0.9) +
+  geom_line(aes(y = mean,   linetype = "Mean"),   linewidth = 0.9) +
+  geom_point(aes(y = median), size = 1.3) +
+  geom_point(aes(y = mean),   size = 1.3) +
+  geom_ribbon(aes(ymin = p25, ymax = p75), alpha = 0.2, fill = "grey70") +
+  scale_linetype_manual(
+    name = "Measure",
+    values = c("Median" = "dashed", "Mean" = "solid")
+  ) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = label_comma()) +
+  labs( #Don't include a title, subtitle or caption: handle in tiks latex
+    x = "Year", 
+    y = "Machinery Totals: Asset Value",
+    title = "Distribution of machinery asset holdings (county level)",
+    subtitle = "Adjusted for ag machinery producer price index"
+  ) +
+  theme_im()
+
+
+```
+
+The two different numbers will generate significantly different per-acre values:
+
+```{r}
+#| echo: false
+
+assets_acres |>
+  group_by(year) |> 
+  summarise(
+    n      = n(),
+    real_peracre   = mean(machinery_per_acre_real, na.rm = TRUE),
+    nominal_peracre = mean(machinery_per_acre, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  ggplot(aes(x = year)) + 
+  geom_line(aes(y = real_peracre, linetype = "real_peracre"), linewidth = 0.9) +
+  geom_line(aes(y = nominal_peracre,   linetype = "nominal_peracre"),   linewidth = 0.9) +
+  geom_point(aes(y = real_peracre), size = 1.3) +
+  geom_point(aes(y = nominal_peracre),   size = 1.3) + 
+   scale_linetype_manual(
+    name = "Measure",
+    values = c("real_peracre" = "dashed", "nominal_peracre" = "solid")
+  ) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = label_comma()) +
+  labs( #Don't include a title, subtitle or caption: handle in tiks latex
+    x = "Year", 
+    y = "Machinery Totals: Asset holdings per acre",
+    title = "machinery asset holdings per acre",
+    subtitle = "real is Adjusted for ag machinery producer price index"
+  ) +
+  theme_im()
+
+
+
+```
+
+Once we adjust machinery asset values for the price inflation of agricultural equipment (using the PPI WPU1114), the trend in real machinery assets per acre declines after 2017. This indicates that the growth in nominal machinery assets is partly driven by rising equipment prices. In real terms, farmers’ machinery capital stock is stagnant or falling between 2017 and 2022, suggesting a reduction in the real quantity or replacement value of equipment owned.
+
+
+In the meanwhile, it corn yields have borne modest gains: 
+
+```{r}
+#| echo: false
+
+corn_yield_survey |>
+  group_by(year) |> 
+  summarise(
+    n      = n(),
+    mean   = mean(yield, na.rm = TRUE),
+    median = median(yield, na.rm = TRUE),
+    p25    = quantile(yield, 0.25, na.rm = TRUE),
+    p75    = quantile(yield, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  ggplot(aes(x = year)) + 
+  geom_line(aes(y = median, linetype = "Median"), linewidth = 0.9) +
+  geom_line(aes(y = mean,   linetype = "Mean"),   linewidth = 0.9) +
+  geom_point(aes(y = median), size = 1.3) +
+  geom_point(aes(y = mean),   size = 1.3) +
+  geom_ribbon(aes(ymin = p25, ymax = p75), alpha = 0.2, fill = "grey70") +
+  scale_linetype_manual(
+    name = "Measure",
+    values = c("Median" = "dashed", "Mean" = "solid")
+  ) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = label_comma()) +
+  labs( #Don't include a title, subtitle or caption: handle in tiks latex
+    x = "Year", 
+    y = "Corn yield (bu/acre, county distribution)",
+    title = "Distribution of corn yields (county level) over time"
+  ) +
+  theme_im()
+
+
+
+```
+
+## Yield Curve: 
+
+Nominal yield curve:
+
+```{r}
+#| echo: false
+
+census_years <- c(2002, 2007, 2012, 2017, 2022)
+
+df_plot <- assets_yields %>%
+  filter(year %in% census_years) %>%
+  mutate(year_factor = factor(year))
+
+# Center of Mass calculations
+
+center_of_mass <- df_plot %>%
+  group_by(year) %>%
+  summarise(
+    mean_machinery = mean(machinery_per_acre, na.rm = TRUE),
+    mean_yield     = mean(yield,              na.rm = TRUE),
+    .groups        = "drop"
+  ) %>%
+  mutate(year_factor = factor(year))  # to match df_plot
+center_of_mass
+
+center_of_mass %>%
+  arrange(year) %>%
+  mutate(
+    delta_machinery = mean_machinery - lag(mean_machinery),
+    delta_yield     = mean_yield - lag(mean_yield)
+  )
+
+
+# Optional: trim extremes for readability
+x_lims <- quantile(df_plot$machinery_per_acre, probs = c(0.01, 0.99), na.rm = TRUE)
+#y_lims <- quantile(df_plot$yield, probs = c(0.01, 0.99), na.rm = TRUE)
+
+ggplot(df_plot, aes(x = machinery_per_acre, y = yield)) +
+  geom_point(alpha = 0.35, size = 0.9, color = "grey40") +
+  geom_smooth(
+    method  = "lm",
+    formula = y ~ poly(x, 2),
+    se      = FALSE,
+    color   = "orange",
+    linewidth = 0.9
+  ) +
+  # centroids
+  geom_point(
+    data        = center_of_mass,
+    inherit.aes = FALSE,
+    aes(x = mean_machinery, y = mean_yield),
+    color = "red",
+    size  = 3
+  ) +
+  geom_text(
+    data        = center_of_mass,
+    inherit.aes = FALSE,
+    aes(x = mean_machinery, y = mean_yield, label = year),
+    vjust = -1,
+    size  = 3,
+    color = "red"
+  ) +
+  coord_cartesian(xlim = x_lims) +
+  facet_wrap(~ year_factor, nrow = 1) +
+  labs(
+    x = "Machinery $ per acre (Nominal)",
+    y = "Corn yield (bu/acre)",
+    title = "Machinery Investment vs Corn Yield by Census Year",
+    subtitle = "Points are counties; red dot is centroid; line is quadratic fit"
+  ) +
+  theme_im()
+
+
+```
+
+Real yield curve, adjusted for PPI:
+
+```{r}
+#| echo: false
+
+census_years <- c(2002, 2007, 2012, 2017, 2022)
+
+df_plot <- assets_yields %>%
+  filter(year %in% census_years) %>%
+  mutate(year_factor = factor(year))
+
+# Center of Mass calculations
+
+center_of_mass <- df_plot %>%
+  group_by(year) %>%
+  summarise(
+    mean_machinery = mean(machinery_per_acre_real, na.rm = TRUE),
+    mean_yield     = mean(yield,              na.rm = TRUE),
+    .groups        = "drop"
+  ) %>%
+  mutate(year_factor = factor(year))  # to match df_plot
+center_of_mass
+
+center_of_mass %>%
+  arrange(year) %>%
+  mutate(
+    delta_machinery = mean_machinery - lag(mean_machinery),
+    delta_yield     = mean_yield - lag(mean_yield)
+  )
+
+
+# Optional: trim extremes for readability
+x_lims <- quantile(df_plot$machinery_per_acre_real, probs = c(0.01, 0.99), na.rm = TRUE)
+#y_lims <- quantile(df_plot$yield, probs = c(0.01, 0.99), na.rm = TRUE)
+
+ggplot(df_plot, aes(x = machinery_per_acre_real, y = yield)) +
+  geom_point(alpha = 0.35, size = 0.9, color = "grey40") +
+  geom_smooth(
+    method  = "lm",
+    formula = y ~ poly(x, 2),
+    se      = FALSE,
+    color   = "orange",
+    linewidth = 0.9
+  ) +
+  # centroids
+  geom_point(
+    data        = center_of_mass,
+    inherit.aes = FALSE,
+    aes(x = mean_machinery, y = mean_yield),
+    color = "red",
+    size  = 3
+  ) +
+  geom_text(
+    data        = center_of_mass,
+    inherit.aes = FALSE,
+    aes(x = mean_machinery, y = mean_yield, label = year),
+    vjust = -1,
+    size  = 3,
+    color = "red"
+  ) +
+  coord_cartesian(xlim = x_lims) +
+  facet_wrap(~ year_factor, nrow = 1) +
+  labs(
+    x = "Machinery $ per acre (PPI Adjusted)",
+    y = "Corn yield (bu/acre)",
+    title = "Machinery Investment vs Corn Yield by Census Year",
+    subtitle = "Points are counties; red dot is centroid; line is quadratic fit"
+  ) +
+  theme_im()
+
+
+```
